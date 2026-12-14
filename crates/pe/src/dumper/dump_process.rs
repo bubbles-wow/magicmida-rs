@@ -372,11 +372,7 @@ pub fn dump_process(
             .sections
             .iter()
             .any(|sec| sec.name.trim_end_matches(' ') == ".reloc");
-        let reloc_hint = if dump_has_reloc {
-            0
-        } else {
-            crate::postprocess::estimate_reloc_table_size(&dump_buf, is_64bit)
-        };
+        let reloc_hint = crate::postprocess::estimate_reloc_table_size(&dump_buf, is_64bit);
         create_reloc_section(&mut pe, reloc_hint);
     }
 
