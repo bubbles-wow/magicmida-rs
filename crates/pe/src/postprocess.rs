@@ -391,7 +391,29 @@ fn collect_relocation_builder(
     // pass runs on the live dump, whose pointers are still at the runtime
     // base, while `build_relocation_table` runs after rebasing to the file
     // base and passes `None` to keep the file-header range.
+    //
+    // The sizing pass also runs on a *memory-layout* buffer (the live dump:
+    // file offset == RVA), so it must read sections at their VA with their
+    // virtual size — the header's PointerToRawData/SizeOfRawData describe
+    // the on-disk file, and for a packed image they lag the decompressed
+    // in-memory layout (raw_size can be a fraction of virtual_size, and
+    // .bss declares raw_size 0 while holding live pointers).  Scanning the
+    // raw range on the live dump therefore misses most of the table the
+    // final pass (sanitized layout: raw == virtual) will generate, which
+    // left the .reloc reservation at the 0x2000 floor for a ~1.5 MB table.
+    let live_layout = range_base.is_some();
     let range_base = range_base.unwrap_or(image_base);
+    // Section span in `data`: (offset into `data`, length).
+    let section_span = |virtual_address: u32, virtual_size: u32, raw_offset: u32, raw_size: u32| {
+        if live_layout {
+            (
+                virtual_address as usize,
+                virtual_size.max(raw_size) as usize,
+            )
+        } else {
+            (raw_offset as usize, raw_size as usize)
+        }
+    };
 
     let mut builder = RelocationTableBuilder::new(image_base, image_size);
 
@@ -427,7 +449,11 @@ fn collect_relocation_builder(
             .sections
             .iter()
             .filter(|s| s.name.trim_end_matches('\0') != ".reloc")
-            .map(|s| (s.virtual_address, s.raw_size, s.characteristics))
+            .map(|s| {
+                let (_, span) =
+                    section_span(s.virtual_address, s.virtual_size, s.raw_offset, s.raw_size);
+                (s.virtual_address, span as u32, s.characteristics)
+            })
             .collect();
         let code_hits = crate::code_relocations::scan_code_relocations(
             data,
@@ -471,8 +497,13 @@ fn collect_relocation_builder(
         // Only skip when the section really is empty in the output buffer.
         let is_uninitialized = (section.characteristics & 0x00000080) != 0;
         if is_uninitialized {
-            let start = section.raw_offset as usize;
-            let end = start.saturating_add(section.raw_size as usize);
+            let (start, span) = section_span(
+                section.virtual_address,
+                section.virtual_size,
+                section.raw_offset,
+                section.raw_size,
+            );
+            let end = start.saturating_add(span);
             let has_data = end <= data.len()
                 && data[start..end].iter().any(|&b| b != 0);
             if !has_data {
@@ -489,12 +520,23 @@ fn collect_relocation_builder(
             continue;
         }
 
-        let section_start = section.raw_offset as usize;
-        let section_size = section.raw_size as usize;
+        let (section_start, mut section_size) = section_span(
+            section.virtual_address,
+            section.virtual_size,
+            section.raw_offset,
+            section.raw_size,
+        );
         let section_end = section_start + section_size;
 
         if section_end > data.len() {
-            continue;
+            // Sizing pass: clamp instead of skipping — a section partly past
+            // the (compacted) live buffer still contributes its in-buffer
+            // pointers, and under-counting here is what under-reserves .reloc.
+            if live_layout && section_start < data.len() {
+                section_size = data.len() - section_start;
+            } else {
+                continue;
+            }
         }
 
         // Scan for absolute addresses pointing to our image
@@ -611,7 +653,7 @@ pub fn build_relocation_table(
         if (reloc_data.len() as u32) > reloc_raw_size {
             return Err(PeError::Parse(format!(
                 "Relocation table ({} bytes) exceeds pre-allocated .reloc raw size ({} bytes); \
-                 increase RELOC_SECTION_VSIZE in dumper.rs",
+                 the estimate_reloc_table_size reservation (create_reloc_section) undersized .reloc",
                 reloc_data.len(),
                 reloc_raw_size
             )));
@@ -886,6 +928,73 @@ mod relocation_metadata_tests {
             off += bs as usize;
         }
         assert!(entries >= 1, "the genuine .data pointer should still be relocated");
+    }
+
+    /// Live-dump (memory) layout fixture: sections are RVA-indexed and the
+    /// header still carries on-disk raw fields (raw_offset 0x200, raw_size
+    /// 0x200) that lag the in-memory virtual layout (VA 0x1000,
+    /// virtual_size 0x1000).  Three runtime pointers sit at RVA 0x1000,
+    /// 0x1800 and the last pointer slot of the section — all beyond the
+    /// on-disk raw range, so a raw-range scan of the live dump finds none
+    /// and the .reloc reservation stays at its floor while the final
+    /// (sanitized-layout) table is far larger.
+    fn make_live_dump(is_64bit: bool, runtime_base: u64) -> Vec<u8> {
+        let mut b = vec![0u8; 0x3000];
+        b[0] = b'M';
+        b[1] = b'Z';
+        b[0x3c] = 0x80;
+        b[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let coff = 0x84;
+        let opt_size: u16 = if is_64bit { 240 } else { 224 };
+        b[coff..coff + 2].copy_from_slice(&(if is_64bit { 0x8664u16 } else { 0x014cu16 }).to_le_bytes());
+        b[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes());
+        b[coff + 16..coff + 18].copy_from_slice(&opt_size.to_le_bytes());
+        let opt = coff + 20;
+        b[opt..opt + 2].copy_from_slice(&(if is_64bit { 0x020bu16 } else { 0x010bu16 }).to_le_bytes());
+        if is_64bit {
+            b[opt + 24..opt + 32].copy_from_slice(&0x140000000u64.to_le_bytes());
+        } else {
+            b[opt + 28..opt + 32].copy_from_slice(&0x400000u32.to_le_bytes());
+        }
+        b[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
+        b[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes()); // FileAlignment
+        b[opt + 56..opt + 60].copy_from_slice(&0x2000u32.to_le_bytes()); // SizeOfImage
+        b[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfHeaders
+        let sh = opt + opt_size as usize;
+        b[sh..sh + 5].copy_from_slice(b".data");
+        b[sh + 8..sh + 12].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualSize
+        b[sh + 12..sh + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+        b[sh + 16..sh + 20].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfRawData (on-disk, lagging)
+        b[sh + 20..sh + 24].copy_from_slice(&0x200u32.to_le_bytes()); // PointerToRawData (on-disk)
+        b[sh + 36..sh + 40].copy_from_slice(&0xC0000040u32.to_le_bytes());
+        let ptr: usize = if is_64bit { 8 } else { 4 };
+        for rva in [0x1000u64, 0x1800, 0x2000 - ptr as u64] {
+            let v = runtime_base + rva;
+            b[rva as usize..rva as usize + ptr]
+                .copy_from_slice(&v.to_le_bytes()[..ptr]);
+        }
+        b
+    }
+
+    #[test]
+    fn estimate_scans_live_dump_layout_at_runtime_base() {
+        // PE64: runtime base differs from the file ImageBase (0x140000000);
+        // the pointers are beyond the on-disk raw range and at RVA offsets,
+        // so only a VA/virtual-size scan at the runtime base can find them.
+        // 3 entries on one page -> padded to 4 -> 8 + 4*2 = 16 bytes.
+        let dump64 = make_live_dump(true, 0x7ff6_0000_0000);
+        assert_eq!(
+            estimate_reloc_table_size(&dump64, true, 0x7ff6_0000_0000),
+            16,
+            "PE64 live-dump estimate must count runtime pointers in the virtual range"
+        );
+        // PE32: same geometry through the 4-byte branch.
+        let dump32 = make_live_dump(false, 0x10000000);
+        assert_eq!(
+            estimate_reloc_table_size(&dump32, false, 0x10000000),
+            16,
+            "PE32 live-dump estimate must count runtime pointers in the virtual range"
+        );
     }
 
     /// The genuine pointer must survive: excluding import metadata must not
