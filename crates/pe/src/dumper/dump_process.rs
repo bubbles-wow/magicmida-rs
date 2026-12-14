@@ -361,18 +361,8 @@ pub fn dump_process(
         // 1.9.1.0 — which the fixed reservation could not hold, and the
         // writer refuses to truncate (correctly: a clamped table crashes
         // under ASLR).
-        //
-        // The sizing scan applies **only** when the dumped section table has
-        // no `.reloc` of its own: classic v1 packed files drop the section,
-        // while every measured v3 packed input keeps one — and for those the
-        // reservation must stay exactly what it was, because their products
-        // are byte-golden (a grown reservation moves `.import`'s VA and the
-        // bytes with it; measured on the x86 gate, 2026-10-26).
-        let dump_has_reloc = pe
-            .sections
-            .iter()
-            .any(|sec| sec.name.trim_end_matches(' ') == ".reloc");
-        let reloc_hint = crate::postprocess::estimate_reloc_table_size(&dump_buf, is_64bit);
+        let reloc_hint =
+            crate::postprocess::estimate_reloc_table_size(&dump_buf, is_64bit, opts.image_base);
         create_reloc_section(&mut pe, reloc_hint);
     }
 

@@ -380,12 +380,18 @@ fn import_metadata_ranges(pe: &PeHeader, data: &[u8], is_64bit: bool) -> Vec<(u3
 fn collect_relocation_builder(
     data: &[u8],
     is_64bit: bool,
+    range_base: Option<u64>,
 ) -> Result<(PeHeader, RelocationTableBuilder), PeError> {
     let pe = PeHeader::from_bytes(data)?;
     // Use the CURRENT image base from the file (after fix_hardcoded_addresses
     // has already patched all runtime addresses to this value)
     let image_base = pe.nt_headers.optional_header.image_base;
     let image_size = pe.nt_headers.optional_header.size_of_image;
+    // `range_base` overrides only the accepted-address range: the sizing
+    // pass runs on the live dump, whose pointers are still at the runtime
+    // base, while `build_relocation_table` runs after rebasing to the file
+    // base and passes `None` to keep the file-header range.
+    let range_base = range_base.unwrap_or(image_base);
 
     let mut builder = RelocationTableBuilder::new(image_base, image_size);
 
@@ -409,7 +415,7 @@ fn collect_relocation_builder(
     );
 
     let ptr_size = if is_64bit { 8 } else { 4 };
-    let image_end = image_base + image_size as u64;
+    let image_end = range_base + image_size as u64;
 
     // ---- x86 only: absolute operands inside executable sections ------------
     //
@@ -425,7 +431,7 @@ fn collect_relocation_builder(
             .collect();
         let code_hits = crate::code_relocations::scan_code_relocations(
             data,
-            image_base as u32,
+            range_base as u32,
             image_size,
             sections,
             |rva| in_import_metadata(rva),
@@ -504,7 +510,7 @@ fn collect_relocation_builder(
                 u32::from_le_bytes(data[file_off..file_off + 4].try_into().unwrap_or([0; 4])) as u64
             };
 
-            if addr >= image_base && addr < image_end {
+            if addr >= range_base && addr < image_end {
                 let entry_rva = section_rva + offset as u32;
                 // Reject entries that would corrupt the import table.  The range
                 // test above is not enough on its own: ASCII in a name string can
@@ -536,8 +542,8 @@ fn collect_relocation_builder(
 /// The full generator runs later on the final file layout, where additional
 /// exclusions apply (the rebuilt import metadata) and compaction may have
 /// removed bytes, so this pass is an upper bound on the real table.
-pub fn estimate_reloc_table_size(data: &[u8], is_64bit: bool) -> u32 {
-    match collect_relocation_builder(data, is_64bit) {
+pub fn estimate_reloc_table_size(data: &[u8], is_64bit: bool, runtime_base: u64) -> u32 {
+    match collect_relocation_builder(data, is_64bit, Some(runtime_base)) {
         Ok((_, builder)) => builder.build().len() as u32,
         Err(_) => 0,
     }
@@ -548,7 +554,7 @@ pub fn build_relocation_table(
     _runtime_image_base: Option<u64>,
     is_64bit: bool,
 ) -> Result<(), PeError> {
-    let (pe, builder) = collect_relocation_builder(out_data, is_64bit)?;
+    let (pe, builder) = collect_relocation_builder(out_data, is_64bit, None)?;
     let reloc_count = builder.count();
     info!("Generated {} relocation entries", reloc_count);
 
