@@ -29,28 +29,30 @@ jobs:
         with:
           targets: x86_64-pc-windows-gnu,i686-pc-windows-gnu
 
-      - name: Put MinGW toolchains on PATH
-        shell: pwsh
-        run: |
-          "${{ steps.msys2.outputs.msys2-location }}\mingw64\bin" >> $env:GITHUB_PATH
-          "${{ steps.msys2.outputs.msys2-location }}\mingw32\bin" >> $env:GITHUB_PATH
-
+      # Per-step PATH only: rustc calls bare `dlltool`, so a shared
+      # PATH puts the wrong arch's dlltool first (invalid bfd target).
       - name: Build x86_64 (cli, gui, mcp)
+        shell: pwsh
         env:
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: ${{ steps.msys2.outputs.msys2-location }}\mingw64\bin\x86_64-w64-mingw32-gcc.exe
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_AR: ${{ steps.msys2.outputs.msys2-location }}\mingw64\bin\x86_64-w64-mingw32-ar.exe
-        run: cargo build --release --target x86_64-pc-windows-gnu --workspace
+        run: |
+          $env:PATH = "${{ steps.msys2.outputs.msys2-location }}\mingw64\bin;$env:PATH"
+          cargo build --release --target x86_64-pc-windows-gnu --workspace
 
       # i686 rustflags per docs/RUNBOOK.md: the system import libraries
       # must be wrapped in --start-group/--end-group or libwinpthread.a
       # references (_CreateEventA@16, _assert, __ms_vsnprintf) stay
       # unresolved.
       - name: Build i686 CLI
+        shell: pwsh
         env:
           CARGO_TARGET_I686_PC_WINDOWS_GNU_LINKER: ${{ steps.msys2.outputs.msys2-location }}\mingw32\bin\i686-w64-mingw32-gcc.exe
           CARGO_TARGET_I686_PC_WINDOWS_GNU_AR: ${{ steps.msys2.outputs.msys2-location }}\mingw32\bin\i686-w64-mingw32-ar.exe
           CARGO_TARGET_I686_PC_WINDOWS_GNU_RUSTFLAGS: "-C link-arg=-Wl,--start-group -C link-arg=-lwinpthread -C link-arg=-lkernel32 -C link-arg=-lmsvcrt -C link-arg=-lmingwex -C link-arg=-Wl,--end-group"
-        run: cargo build --release --target i686-pc-windows-gnu -p mida-cli
+        run: |
+          $env:PATH = "${{ steps.msys2.outputs.msys2-location }}\mingw32\bin;$env:PATH"
+          cargo build --release --target i686-pc-windows-gnu -p mida-cli
 
       - name: Stage artifacts
         shell: pwsh
