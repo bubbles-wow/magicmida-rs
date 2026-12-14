@@ -16,8 +16,11 @@ jobs:
 
       # MSYS2 supplies both MinGW GCCs. The i686 one ships a real
       # libgcc_eh.a, so the synthetic stub in docs/RUNBOOK.md
-      # ("x86 编译") is not needed here.
+      # ("x86 编译") is not needed here. A fresh setup-msys2 install
+      # lands in the runner temp dir, not a fixed drive-root path,
+      # so every path below derives from its msys2-location output.
       - uses: msys2/setup-msys2@v2
+        id: msys2
         with:
           msystem: MINGW64
           install: mingw-w64-x86_64-gcc mingw-w64-i686-gcc
@@ -29,13 +32,13 @@ jobs:
       - name: Put MinGW toolchains on PATH
         shell: pwsh
         run: |
-          "C:\msys64\mingw64\bin" >> $env:GITHUB_PATH
-          "C:\msys64\mingw32\bin" >> $env:GITHUB_PATH
+          "${{ steps.msys2.outputs.msys2-location }}\mingw64\bin" >> $env:GITHUB_PATH
+          "${{ steps.msys2.outputs.msys2-location }}\mingw32\bin" >> $env:GITHUB_PATH
 
       - name: Build x86_64 (cli, gui, mcp)
         env:
-          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: C:\msys64\mingw64\bin\x86_64-w64-mingw32-gcc.exe
-          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_AR: C:\msys64\mingw64\bin\x86_64-w64-mingw32-ar.exe
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: ${{ steps.msys2.outputs.msys2-location }}\mingw64\bin\x86_64-w64-mingw32-gcc.exe
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_AR: ${{ steps.msys2.outputs.msys2-location }}\mingw64\bin\x86_64-w64-mingw32-ar.exe
         run: cargo build --release --target x86_64-pc-windows-gnu --workspace
 
       # i686 rustflags per docs/RUNBOOK.md: the system import libraries
@@ -44,8 +47,8 @@ jobs:
       # unresolved.
       - name: Build i686 CLI
         env:
-          CARGO_TARGET_I686_PC_WINDOWS_GNU_LINKER: C:\msys64\mingw32\bin\i686-w64-mingw32-gcc.exe
-          CARGO_TARGET_I686_PC_WINDOWS_GNU_AR: C:\msys64\mingw32\bin\i686-w64-mingw32-ar.exe
+          CARGO_TARGET_I686_PC_WINDOWS_GNU_LINKER: ${{ steps.msys2.outputs.msys2-location }}\mingw32\bin\i686-w64-mingw32-gcc.exe
+          CARGO_TARGET_I686_PC_WINDOWS_GNU_AR: ${{ steps.msys2.outputs.msys2-location }}\mingw32\bin\i686-w64-mingw32-ar.exe
           CARGO_TARGET_I686_PC_WINDOWS_GNU_RUSTFLAGS: "-C link-arg=-Wl,--start-group -C link-arg=-lwinpthread -C link-arg=-lkernel32 -C link-arg=-lmsvcrt -C link-arg=-lmingwex -C link-arg=-Wl,--end-group"
         run: cargo build --release --target i686-pc-windows-gnu -p mida-cli
 
